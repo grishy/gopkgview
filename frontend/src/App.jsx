@@ -1,407 +1,255 @@
-import React, {
-  useLayoutEffect,
-  useCallback,
-  useState,
-  useEffect,
-} from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
-  ReactFlow,
-  MiniMap,
-  Controls,
   Background,
-  ReactFlowProvider,
+  BackgroundVariant,
+  Controls,
+  getNodesBounds,
   MarkerType,
-  useNodesState,
+  MiniMap,
+  ReactFlow,
+  ReactFlowProvider,
   useEdgesState,
+  useNodesState,
   useReactFlow,
 } from "@xyflow/react";
-import ELK from "elkjs/lib/elk.bundled.js";
-
-import GoPkgViewControls from "./GoPkgViewControls";
-
 import "@xyflow/react/dist/style.css";
 
-const elk = new ELK();
+import GoPkgViewControls from "./GoPkgViewControls";
+import { layoutGraph } from "./layout";
 
-// Elk has a *huge* amount of options to configure. To see everything you can
-// tweak check out:
-// - https://www.eclipse.org/elk/reference/algorithms.html
-// - https://www.eclipse.org/elk/reference/options.html
-const elkOptions = {
-  "elk.algorithm": "layered",
-  "elk.direction": "RIGHT",
-  "elk.edgeRouting": "SPLINES",
-  "elk.layered.edgeRouting.splines.mode": "CONSERVATIVE",
-  "elk.layered.layering.strategy": "NETWORK_SIMPLEX",
-  "elk.layered.spacing.nodeNodeBetweenLayers": 200,
-  "elk.spacing.nodeNodeBetweenLayers": 100,
-  "elk.spacing.nodeNode": 30,
-  "elk.spacing.edgeEdge": 20,
-  "elk.spacing.edgeNode": 50,
-};
-
-const typeToColor = {
+// Node background. Local packages ("loc") use the default background.
+const typeColor = {
   std: "#ecfccb",
   ext: "#eff6ff",
   err: "#ffefef",
 };
 
-const colorIn = "rgb(34 197 94)";
-const colorOut = "rgb(59 130 246)";
-const defaultMarker = { type: MarkerType.Arrow, width: 24, height: 24 };
+const colorToSelected = "rgb(34 197 94)";
+const colorFromSelected = "rgb(59 130 246)";
+const colorHovered = "rgb(255 0 0)";
 
-const getLayoutedElements = async (nodes, edges) => {
-  // All fields will be passed to ELK and saved in the resulting node
-  const elkGraph = {
-    id: "root",
-    layoutOptions: elkOptions,
-    edges,
-    children: nodes,
-  };
-
-  try {
-    const { children, edges: layoutedEdges } = await elk.layout(elkGraph);
-    const layoutedNodes = children.map(({ x, y, ...node }) => ({
-      ...node,
-      position: { x, y },
-    }));
-
-    return { nodes: layoutedNodes, edges: layoutedEdges };
-  } catch (error) {
-    console.error("ELK layout failed:", error);
-    return { nodes, edges };
-  }
+const initialFilters = {
+  showStd: false,
+  showExt: false,
+  showErr: true,
+  onlySelectedEdges: false,
 };
 
-function LayoutFlow() {
-  const [initialNodes, setInitialNodes] = useState([]);
-  const [initialEdges, setInitialEdges] = useState([]);
+export default function App() {
+  return (
+    <ReactFlowProvider>
+      <GraphView />
+    </ReactFlowProvider>
+  );
+}
+
+function GraphView() {
+  const [graph, setGraph] = useState(null);
+  const [error, setError] = useState(null);
+  const [filters, setFilters] = useState(initialFilters);
+  const [selectedId, setSelectedId] = useState(null);
+  const [hoveredId, setHoveredId] = useState(null);
 
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+  const { fitBounds } = useReactFlow();
 
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-
-  const [params, setParams] = useState({
-    displayStd: false,
-    displayExt: false,
-    displayErr: true,
-    onlySelectedEdges: false,
-  });
-
-  const [selectedNode, setSelectedNode] = useState(null);
-  const [hoveredNode, setHoveredNode] = useState(null);
-
-  const { fitView } = useReactFlow();
-
-  // Initial data download
   useEffect(() => {
-    const createNode = (n) => ({
-      id: n.ImportPath,
-      pkgType: n.PkgType,
-      // TODO: Either use a monospace font or calculate the width better?
-      width: Math.max(
-        80,
-        (n.PkgType !== "loc" ? n.ImportPath : n.Name).length * 7
-      ),
-      height: 40,
-      // React Flow options
-      data: { label: n.PkgType !== "loc" ? n.ImportPath : n.Name },
-      position: { x: 0, y: 0 },
-      style: { background: typeToColor[n.PkgType] },
-      targetPosition: "left",
-      sourcePosition: "right",
-      connectable: false,
-      deletable: false,
-    });
-
-    const createEdge = (e) => ({
-      id: `${e.From}-${e.To}`,
-      source: e.From,
-      target: e.To,
-      // React Flow options
-      deletable: false,
-      reconnectable: false,
-      markerEnd: { type: MarkerType.Arrow, width: 24, height: 24 },
-    });
-
-    const fetchData = async () => {
-      try {
-        const { nodes, edges } = await fetch("/data").then((res) => res.json());
-        const initialNodes = nodes.map(createNode);
-        const initialEdges = edges.map(createEdge);
-
-        setInitialNodes(initialNodes);
-        setInitialEdges(initialEdges);
-        setNodes(initialNodes);
-        setEdges(initialEdges);
-      } catch (err) {
-        setError(err.message);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchData();
+    fetch("/data")
+      .then((res) => {
+        if (!res.ok) {
+          throw new Error(`GET /data: ${res.status} ${res.statusText}`);
+        }
+        return res.json();
+      })
+      .then(setGraph)
+      .catch((err) => setError(err.message));
   }, []);
 
-  // Initial
   useEffect(() => {
-    onLayout({
-      initialNodes,
-      initialEdges,
-      params,
-      selectedNode,
-      setNodes,
-      setEdges,
-      fitView,
-    });
-    setHoveredNode(null);
-  }, [
-    // Initial layout
-    initialNodes,
-    initialEdges,
-    // Update on changes
-    params,
-    selectedNode,
-  ]);
+    if (!graph) return;
 
-  // Effect to update styles based on hovered node
-  useEffect(
-    () => onHoverChange(hoveredNode, selectedNode, edges, setNodes, setEdges),
-    [hoveredNode]
+    const { packages, imports } = visibleGraph(graph, filters, selectedId);
+    const flowEdges = imports.map(toFlowEdge);
+    const flowNodes = toFlowNodes(packages, imports);
+
+    // Ignore a layout that finishes after a newer layout starts.
+    let stale = false;
+    layoutGraph(flowNodes, flowEdges)
+      .then((positionedNodes) => {
+        if (stale) return;
+        setNodes(positionedNodes);
+        setEdges(flowEdges);
+        // Use the bounds from the layout. fitView is too early here: React Flow did not measure the new nodes yet.
+        fitBounds(getNodesBounds(positionedNodes));
+      })
+      .catch((err) => setError(`Layout failed: ${err.message}`));
+
+    return () => {
+      stale = true;
+    };
+  }, [graph, filters, selectedId, setNodes, setEdges, fitBounds]);
+
+  // The hovered node can disappear after a new layout.
+  const hoveredPkg = nodes.find((node) => node.id === hoveredId)?.data.pkg ?? null;
+  const activeHoverId = hoveredPkg ? hoveredId : null;
+
+  const styledNodes = useMemo(() => highlightNodes(nodes, edges, activeHoverId), [nodes, edges, activeHoverId]);
+  const styledEdges = useMemo(
+    () => edges.map((edge) => ({ ...edge, ...edgeStyle(edge, activeHoverId, selectedId) })),
+    [edges, activeHoverId, selectedId],
   );
 
-  if (loading) return <div>Loading...</div>;
-  if (error) return <div>Error: {error}</div>;
+  if (error) return <p className="gopkgview-message">Error: {error}</p>;
+  if (!graph) return <p className="gopkgview-message">Loading...</p>;
+
   return (
     <ReactFlow
-      nodes={nodes}
-      edges={edges}
+      nodes={styledNodes}
+      edges={styledEdges}
       onNodesChange={onNodesChange}
       onEdgesChange={onEdgesChange}
-      onNodeClick={(event, node) => {
-        setSelectedNode(node);
-      }}
-      onNodeMouseEnter={(event, node) => {
-        setHoveredNode(node);
-      }}
-      onNodeMouseLeave={() => {
-        setHoveredNode(null);
-      }}
+      onNodeClick={(_, node) => setSelectedId(node.id)}
+      onNodeMouseEnter={(_, node) => setHoveredId(node.id)}
+      onNodeMouseLeave={() => setHoveredId(null)}
       minZoom={0.1}
       maxZoom={3}
-      fitView
-      fitViewOptions={{ padding: 0.5 }}
+      forceColorMode="light"
     >
       <MiniMap nodeStrokeWidth={3} />
       <Controls />
       <GoPkgViewControls
-        hoveredNode={hoveredNode}
-        setParams={setParams}
-        setHoveredNode={setHoveredNode}
-        setSelectedNode={setSelectedNode}
-        params={params}
-        selectedNode={selectedNode}
+        filters={filters}
+        setFilters={setFilters}
+        selectedId={selectedId}
+        onUnselect={() => {
+          setSelectedId(null);
+          setFilters((current) => ({ ...current, onlySelectedEdges: false }));
+        }}
+        hoveredPkg={hoveredPkg}
       />
-      <Background variant="dots" gap={12} size={1} />
+      <Background variant={BackgroundVariant.Dots} gap={12} size={1} />
     </ReactFlow>
   );
 }
 
-export default function App() {
-  return (
-    <div style={{ width: "100vw", height: "100vh" }}>
-      <ReactFlowProvider>
-        <LayoutFlow />
-      </ReactFlowProvider>
-    </div>
-  );
-}
+function visibleGraph(graph, filters, selectedId) {
+  let packages = graph.nodes;
+  let imports = graph.edges;
 
-async function onLayout({
-  initialNodes,
-  initialEdges,
-  params,
-  selectedNode,
-  setNodes,
-  setEdges,
-  fitView,
-}) {
-  let selected = initialNodes;
-
-  if (selectedNode) {
-    const selectedId = selectedNode.id;
-
-    selected = initialNodes.filter((node) => {
-      // Include the selected node itself
-      if (node.id === selectedId) return true;
-
-      // Include nodes that have direct connections with the selected node
-      return initialEdges.some(
-        (edge) =>
-          (edge.source === node.id && edge.target === selectedId) ||
-          (edge.target === node.id && edge.source === selectedId)
-      );
-    });
-
-    // selected = selected.map((n) => {
-    //   if (n.id === selectedId) {
-    //     return { ...n, style: { ...n.style, border: "2px solid red" } };
-    //   }
-
-    //   return n;
-    // });
-  }
-
-  const filteredNodes = selected.filter((n) => {
-    if (selectedNode && n.id === selectedNode.id) return true;
-    if (n.pkgType === "loc") return true;
-    if (n.pkgType === "std") return params.displayStd;
-    if (n.pkgType === "ext") return params.displayExt;
-    if (n.pkgType === "err") return params.displayErr;
-
-    throw new Error("Unknown node type " + n.pkgType);
-  });
-
-  let filteredEdges = initialEdges.filter(
-    ({ source, target }) =>
-      filteredNodes.some((node) => node.id === source) &&
-      filteredNodes.some((node) => node.id === target)
-  );
-
-  if (params.onlySelectedEdges) {
-    filteredEdges = filteredEdges.filter(
-      (e) => selectedNode.id === e.source || selectedNode.id === e.target
-    );
-  }
-
-  const layout = await getLayoutedElements(filteredNodes, filteredEdges);
-
-  // Update type to not show connections dots everywhere on node fron both sides
-  layout.nodes.forEach((node) => {
-    const hasInput = filteredEdges.some((edge) => edge.target === node.id);
-    const hasOutput = filteredEdges.some((edge) => edge.source === node.id);
-
-    if (hasInput && hasOutput) {
-      node.type = "default";
-    } else if (hasInput) {
-      node.type = "output";
-    } else if (hasOutput) {
-      node.type = "input";
+  if (selectedId) {
+    const neighbors = new Set([selectedId]);
+    for (const { from, to } of imports) {
+      if (from === selectedId) neighbors.add(to);
+      if (to === selectedId) neighbors.add(from);
     }
-  });
-
-  if (selectedNode) {
-    layout.edges = selectedEdges(selectedNode, layout.edges);
+    packages = packages.filter((pkg) => neighbors.has(pkg.importPath));
   }
 
-  setNodes(layout.nodes);
-  setEdges(layout.edges);
+  packages = packages.filter((pkg) => pkg.importPath === selectedId || isTypeShown(pkg.type, filters));
 
-  // TODO: Remove this hack
-  // Fit the view after the layout is done
-  setTimeout(() => {
-    window.requestAnimationFrame(() => fitView());
-  }, 20);
+  const shown = new Set(packages.map((pkg) => pkg.importPath));
+  imports = imports.filter(({ from, to }) => shown.has(from) && shown.has(to));
+
+  if (selectedId && filters.onlySelectedEdges) {
+    imports = imports.filter(({ from, to }) => from === selectedId || to === selectedId);
+  }
+
+  return { packages, imports };
 }
 
-function onHoverChange(hoveredNode, selectedNode, edges, setNodes, setEdges) {
-  const highlightedMarker = {
-    ...defaultMarker,
-    color: "red",
-    width: 32,
-    height: 32,
+function isTypeShown(type, filters) {
+  switch (type) {
+    case "loc":
+      return true;
+    case "std":
+      return filters.showStd;
+    case "ext":
+      return filters.showExt;
+    case "err":
+      return filters.showErr;
+    default:
+      throw new Error(`Unknown package type: ${type}`);
+  }
+}
+
+function toFlowNodes(packages, imports) {
+  const importers = new Set(imports.map(({ from }) => from));
+  const imported = new Set(imports.map(({ to }) => to));
+
+  return packages.map((pkg) => {
+    const label = packageLabel(pkg);
+    return {
+      id: pkg.importPath,
+      type: nodeType(imported.has(pkg.importPath), importers.has(pkg.importPath)),
+      data: { label, pkg },
+      position: { x: 0, y: 0 },
+      width: Math.max(80, label.length * 7), // Approximately 7 px for each character.
+      height: 40,
+      style: { background: typeColor[pkg.type] },
+      targetPosition: "left",
+      sourcePosition: "right",
+      connectable: false,
+      deletable: false,
+    };
+  });
+}
+
+// A main package shows its directory name, because go build gives this name to the binary.
+function packageLabel(pkg) {
+  if (pkg.type !== "loc") return pkg.importPath;
+  if (pkg.name === "main") return pkg.importPath.split("/").pop();
+  return pkg.name;
+}
+
+// An "input" node has only an output handle. An "output" node has only an input handle.
+function nodeType(hasIncoming, hasOutgoing) {
+  if (hasIncoming && !hasOutgoing) return "output";
+  if (!hasIncoming && hasOutgoing) return "input";
+  return "default";
+}
+
+function toFlowEdge({ from, to }) {
+  return {
+    id: `${from}->${to}`,
+    source: from,
+    target: to,
+    deletable: false,
+    reconnectable: false,
   };
-
-  // Reset state when no node is hovered
-  if (!hoveredNode) {
-    setNodes((nodes) =>
-      nodes.map((node) => ({
-        ...node,
-        style: { ...node.style, opacity: 1.0 },
-      }))
-    );
-
-    setEdges((edges) =>
-      edges.map((edge) => ({
-        ...edge,
-        style: {},
-        markerEnd: defaultMarker,
-      }))
-    );
-
-    if (selectedNode) {
-      setEdges((edges) => {
-        return selectedEdges(selectedNode, edges);
-      });
-    }
-
-    return;
-  }
-
-  // Find all nodes connected to the hovered node
-  const connectedNodes = new Set([
-    hoveredNode.id,
-    ...edges
-      .filter(
-        (edge) =>
-          edge.source === hoveredNode.id || edge.target === hoveredNode.id
-      )
-      .flatMap((edge) => [edge.source, edge.target]),
-  ]);
-
-  // Update node visibility
-  setNodes((nodes) =>
-    nodes.map((node) => ({
-      ...node,
-      style: {
-        ...node.style,
-        opacity: connectedNodes.has(node.id) ? 1.0 : 0.2,
-      },
-    }))
-  );
-
-  // Update edge styling
-  setEdges((edges) =>
-    edges.map((edge) => {
-      const isConnected =
-        edge.source === hoveredNode.id || edge.target === hoveredNode.id;
-
-      return {
-        ...edge,
-        style: isConnected ? { stroke: "red" } : { opacity: 0.1 },
-        markerEnd: isConnected ? highlightedMarker : defaultMarker,
-      };
-    })
-  );
 }
 
-function selectedEdges(selectedNode, eds) {
-  return eds.map((e) => {
-    if (e.target === selectedNode.id) {
-      return {
-        ...e,
-        style: { stroke: colorIn },
-        markerEnd: {
-          ...defaultMarker,
-          color: colorIn,
-        },
-      };
-    }
+function marker(color, size = 24) {
+  return { type: MarkerType.Arrow, width: size, height: size, color };
+}
 
-    if (e.source === selectedNode.id) {
-      return {
-        ...e,
-        style: { stroke: colorOut },
-        markerEnd: {
-          ...defaultMarker,
-          color: colorOut,
-        },
-      };
-    }
+function highlightNodes(nodes, edges, hoveredId) {
+  if (!hoveredId) return nodes;
 
-    return e;
-  });
+  const connected = new Set([hoveredId]);
+  for (const { source, target } of edges) {
+    if (source === hoveredId) connected.add(target);
+    if (target === hoveredId) connected.add(source);
+  }
+
+  return nodes.map((node) => ({
+    ...node,
+    style: { ...node.style, opacity: connected.has(node.id) ? 1 : 0.2 },
+  }));
+}
+
+function edgeStyle(edge, hoveredId, selectedId) {
+  if (hoveredId) {
+    if (edge.source === hoveredId || edge.target === hoveredId) {
+      return { style: { stroke: colorHovered }, markerEnd: marker(colorHovered, 32) };
+    }
+    return { style: { opacity: 0.1 }, markerEnd: marker() };
+  }
+  if (edge.target === selectedId) {
+    return { style: { stroke: colorToSelected }, markerEnd: marker(colorToSelected) };
+  }
+  if (edge.source === selectedId) {
+    return { style: { stroke: colorFromSelected }, markerEnd: marker(colorFromSelected) };
+  }
+  return { style: {}, markerEnd: marker() };
 }

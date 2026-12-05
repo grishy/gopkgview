@@ -1,186 +1,176 @@
-// Package graph provides functionality for building and analyzing Go dependency graphs.
+// Package graph makes the import graph of a Go project from the `go list` output.
 package graph
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"go/build"
-	"log/slog"
-	"os"
-	"path/filepath"
-	"sync"
-
-	"golang.org/x/mod/modfile"
-
-	"github.com/grishy/gopkgview/trie"
+	"os/exec"
+	"slices"
+	"strings"
 )
 
-// PkgTypeEnum represents the type of a Go package (standard library, external, local, or error).
-type PkgTypeEnum string
+// PkgType is the type of a package in the UI.
+type PkgType string
 
-// Package type constants.
 const (
-	PkgTypeStdLib PkgTypeEnum = "std" // Standard library package
-	PkgTypeExtLib PkgTypeEnum = "ext" // External package (from go.mod)
-	PkgTypeLocal  PkgTypeEnum = "loc" // Local project package
-	PkgTypeErr    PkgTypeEnum = "err" // Package with import errors
+	PkgTypeStd   PkgType = "std" // Standard library.
+	PkgTypeExt   PkgType = "ext" // Package of a dependency module.
+	PkgTypeLocal PkgType = "loc" // Package of a main module (go.mod or go.work).
+	PkgTypeErr   PkgType = "err" // Package that the go command cannot load.
 )
 
-// Node represents a package node in the dependency graph.
+// Node is a package in the graph.
 type Node struct {
-	ImportPath string
-	Name       string
-	PkgType    PkgTypeEnum
+	ImportPath string  `json:"importPath"`
+	Name       string  `json:"name"`
+	Type       PkgType `json:"type"`
+	Error      string  `json:"error,omitempty"`
 }
 
-// Edge represents a dependency relationship between two packages.
+// Edge is an import: package From imports package To.
 type Edge struct {
-	From string
-	To   string
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
-// Graph represents a complete dependency graph for a Go project.
+// Graph has the local packages, their direct imports, and the edges between them.
+// The graph does not include the imports of standard and external packages.
 type Graph struct {
-	buildCtx *build.Context
-	absRoot  string
-	gomodIdx *trie.PathTrie
-
-	parseMx    sync.Mutex
-	parseWg    sync.WaitGroup
-	parseSem   chan struct{}
-	parseCache map[string]struct{} // Visited packages
-
-	// We build graph during graph creation, so we don't need to lock these later.
-	nodes []Node
-	edges []Edge
+	Nodes []Node `json:"nodes"`
+	Edges []Edge `json:"edges"`
 }
 
-// New creates a new graph of dependencies starting from the root directory.
-// maxGoroutines is the maximum number of goroutines to use for parsing in parallel.
-func New(gomod, root string, maxGoroutines uint) (*Graph, error) {
-	absRoot, err := filepath.Abs(root)
+// goListPackage has the fields of `go list -json` that the graph uses. See `go help list`.
+type goListPackage struct {
+	ImportPath string   `json:"ImportPath"`
+	Name       string   `json:"Name"`
+	Standard   bool     `json:"Standard"`
+	DepOnly    bool     `json:"DepOnly"`
+	Imports    []string `json:"Imports"`
+	Module     *struct {
+		Main bool `json:"Main"`
+	} `json:"Module"`
+	Error *struct {
+		Err string `json:"Err"`
+	} `json:"Error"`
+}
+
+// Load runs `go list` in dir for the package patterns and makes the graph.
+func Load(ctx context.Context, dir string, patterns []string) (*Graph, error) {
+	args := []string{"list", "-e", "-deps", "-json=ImportPath,Name,Standard,DepOnly,Imports,Module,Error", "--"}
+	//nolint:gosec // G204: This tool must run go with the package patterns of the user.
+	cmd := exec.CommandContext(ctx, "go", append(args, patterns...)...)
+	cmd.Dir = dir
+
+	out, err := cmd.Output()
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return nil, fmt.Errorf("go list: %w\n%s", err, bytes.TrimSpace(exitErr.Stderr))
+	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to get absolute path: %w", err)
+		return nil, fmt.Errorf("go list: %w", err)
 	}
 
-	gomodIdx, err := parseGoMod(gomod)
+	var pkgs []goListPackage
+	for dec := json.NewDecoder(bytes.NewReader(out)); dec.More(); {
+		var pkg goListPackage
+		if decodeErr := dec.Decode(&pkg); decodeErr != nil {
+			return nil, fmt.Errorf("decode go list output: %w", decodeErr)
+		}
+		pkgs = append(pkgs, pkg)
+	}
+
+	return newGraph(pkgs)
+}
+
+func newGraph(pkgs []goListPackage) (*Graph, error) {
+	if !slices.ContainsFunc(pkgs, isLocal) {
+		var errs []string
+		for _, pkg := range pkgs {
+			if !pkg.DepOnly && pkg.Error != nil {
+				errs = append(errs, pkg.Error.Err)
+			}
+		}
+		msg := "no package of the main module matches the patterns"
+		if len(errs) > 0 {
+			msg += ": " + strings.Join(errs, "; ")
+		}
+		return nil, errors.New(msg + ". Run gopkgview in a Go module or workspace")
+	}
+
+	edges, err := localImports(pkgs)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse go.mod: %w", err)
+		return nil, err
 	}
 
-	graph := &Graph{
-		buildCtx: &build.Default,
-		absRoot:  absRoot,
-		gomodIdx: gomodIdx,
-
-		parseMx:    sync.Mutex{},
-		parseWg:    sync.WaitGroup{},
-		parseSem:   make(chan struct{}, maxGoroutines),
-		parseCache: make(map[string]struct{}),
-
-		nodes: []Node{},
-		edges: []Edge{},
+	imported := make(map[string]bool, len(edges))
+	for _, edge := range edges {
+		imported[edge.To] = true
 	}
 
-	graph.buildCtx.Dir = absRoot
-
-	graph.parseWg.Add(1)
-	go graph.recurseImport(".", absRoot)
-	graph.parseWg.Wait()
-
-	return graph, nil
-}
-
-// Nodes returns all nodes in the dependency graph.
-func (g *Graph) Nodes() []Node {
-	return g.nodes
-}
-
-// Edges returns all edges in the dependency graph.
-func (g *Graph) Edges() []Edge {
-	return g.edges
-}
-
-func (g *Graph) recurseImport(path, srcDir string) {
-	defer g.parseWg.Done()
-
-	// Limit the number of goroutines in flight
-	g.parseSem <- struct{}{}
-	defer func() { <-g.parseSem }()
-
-	// Avoid parsing the same package multiple times
-	g.parseMx.Lock()
-	if _, ok := g.parseCache[path]; ok {
-		g.parseMx.Unlock()
-		return
-	}
-	g.parseCache[path] = struct{}{}
-	g.parseMx.Unlock()
-
-	pkg, err := g.buildCtx.Import(path, srcDir, 0)
-	if err != nil {
-		//nolint:sloglint // simple CLI tool, global logger acceptable
-		slog.Warn("failed to import package", "path", path, "error", err)
-
-		g.addNode(path, "[err] "+path, PkgTypeErr)
-		return
-	}
-
-	pkgType := PkgTypeLocal
-	if pkg.Goroot {
-		pkgType = PkgTypeStdLib
-	} else if g.gomodIdx.HasPrefix(pkg.ImportPath) {
-		pkgType = PkgTypeExtLib
-	}
-
-	g.addNode(pkg.ImportPath, pkg.Name, pkgType)
-	for _, imp := range pkg.Imports {
-		// We don't want to recurse into std lib or external packages
-		if pkgType != PkgTypeLocal {
+	nodes := []Node{}
+	for _, pkg := range pkgs {
+		// Show the local packages and their imports.
+		// Also show the packages that match a pattern, because they can have a load error.
+		if !isLocal(pkg) && !imported[pkg.ImportPath] && pkg.DepOnly {
 			continue
 		}
 
-		g.addEdge(pkg.ImportPath, imp)
-
-		g.parseWg.Add(1)
-		go g.recurseImport(imp, pkg.Dir)
+		node := Node{ImportPath: pkg.ImportPath, Name: pkg.Name, Type: pkgType(pkg)}
+		if pkg.Error != nil {
+			node.Error = pkg.Error.Err
+		}
+		nodes = append(nodes, node)
 	}
+
+	return &Graph{Nodes: nodes, Edges: edges}, nil
 }
 
-func (g *Graph) addNode(path, name string, pkgType PkgTypeEnum) {
-	g.parseMx.Lock()
-	defer g.parseMx.Unlock()
-	g.nodes = append(g.nodes, Node{
-		ImportPath: path,
-		Name:       name,
-		PkgType:    pkgType,
-	})
+// localImports returns one edge for each import of each local package.
+func localImports(pkgs []goListPackage) ([]Edge, error) {
+	listed := make(map[string]bool, len(pkgs))
+	for _, pkg := range pkgs {
+		listed[pkg.ImportPath] = true
+	}
+
+	edges := []Edge{}
+	for _, pkg := range pkgs {
+		if !isLocal(pkg) {
+			continue
+		}
+		for _, imp := range pkg.Imports {
+			if imp == "C" {
+				continue // "C" is the cgo pseudo-package. go list does not show it as a package.
+			}
+			if !listed[imp] {
+				return nil, fmt.Errorf("%s imports %s, but go list does not show this package", pkg.ImportPath, imp)
+			}
+			edges = append(edges, Edge{From: pkg.ImportPath, To: imp})
+		}
+	}
+	return edges, nil
 }
 
-func (g *Graph) addEdge(from, to string) {
-	g.parseMx.Lock()
-	defer g.parseMx.Unlock()
-	g.edges = append(g.edges, Edge{
-		From: from,
-		To:   to,
-	})
+// isLocal reports if the package is in a main module. A local package with a load error is also local,
+// so that the graph shows its imports, for example an import cycle.
+func isLocal(pkg goListPackage) bool {
+	return pkg.Module != nil && pkg.Module.Main
 }
 
-func parseGoMod(gomod string) (*trie.PathTrie, error) {
-	modContent, err := os.ReadFile(gomod)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read go.mod: %w", err)
+func pkgType(pkg goListPackage) PkgType {
+	switch {
+	case pkg.Error != nil:
+		return PkgTypeErr
+	case pkg.Standard:
+		return PkgTypeStd
+	case isLocal(pkg):
+		return PkgTypeLocal
+	case pkg.Module != nil:
+		return PkgTypeExt
+	default:
+		// No module: GOPATH mode or file arguments. These are not supported.
+		return PkgTypeErr
 	}
-
-	gomodContent, err := modfile.Parse("in", modContent, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse go.mod: %w", err)
-	}
-
-	// TODO: Here is an inaccuracy, because I need to handle also replace directive.
-	trieIndex := trie.New()
-	for _, require := range gomodContent.Require {
-		trieIndex.Put(require.Mod.Path)
-	}
-
-	return trieIndex, nil
 }

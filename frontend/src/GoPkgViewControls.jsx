@@ -1,110 +1,64 @@
 import { Panel } from "@xyflow/react";
 import "./controls.css";
 
-function ControlButton({ text, getter, onClick, description }) {
-  const activeClass = getter ? `gopkgview-btn-active` : "";
+const typeToggles = [
+  { key: "showExt", text: "External", description: "Show the packages of dependency modules." },
+  { key: "showStd", text: "Std", description: "Show the packages of the Go standard library." },
+  { key: "showErr", text: "Failed", description: "Show the packages that go list cannot load." },
+];
 
+function ToggleButton({ text, description, active, onClick }) {
   return (
-    <div
+    <button
+      type="button"
       title={description}
+      aria-pressed={active}
       onClick={onClick}
-      className={`gopkgview-btn ${activeClass}`}
+      className={active ? "gopkgview-btn gopkgview-btn-active" : "gopkgview-btn"}
     >
       {text}
-    </div>
+    </button>
   );
 }
 
-function Selected({
-  selectedNode,
-  setParams,
-  setSelectedNode,
-  params,
-  setHoveredNode,
-}) {
-  if (!selectedNode) return null;
-  return (
-    <>
-      <div className="gopkgview-ctrl-top">
-        <div
-          onClick={() => {
-            setParams({ ...params, onlySelectedEdges: false });
-            setHoveredNode(null);
-            setSelectedNode(null);
-          }}
-          className="gopkgview-btn gopkgview-btn-close"
-        >
-          ✕ Unselect
-        </div>
-        <div
-          onClick={() =>
-            setParams({
-              ...params,
-              onlySelectedEdges: !params.onlySelectedEdges,
-            })
-          }
-          className={`gopkgview-btn ${
-            params.onlySelectedEdges ? "gopkgview-btn-active" : ""
-          }`}
-        >
-          Show only direct edges
-        </div>
-      </div>
-      <span className="gopkgview-ctrl-title">{selectedNode.id}</span>
-    </>
-  );
-}
-
-export default function GoPkgViewControls({
-  hoveredNode,
-  params,
-  setParams,
-  setHoveredNode,
-  setSelectedNode,
-  selectedNode,
-}) {
-  const controlModeBtn = [
-    {
-      text: "External",
-      getter: params.displayExt,
-      description: "Show external packages. Base on go.mod.",
-      onClick: () => setParams({ ...params, displayExt: !params.displayExt }),
-    },
-    {
-      text: "Std",
-      description: "Show standard library packages of Go.",
-      getter: params.displayStd,
-      onClick: () => setParams({ ...params, displayStd: !params.displayStd }),
-    },
-    {
-      text: "Failed",
-      getter: params.displayErr,
-      description:
-        "Show packages with parse errors.\nSee errors in the console.",
-      onClick: () => setParams({ ...params, displayErr: !params.displayErr }),
-    },
-  ];
+export default function GoPkgViewControls({ filters, setFilters, selectedId, onUnselect, hoveredPkg }) {
+  const toggle = (key) => setFilters((current) => ({ ...current, [key]: !current[key] }));
 
   return (
     <>
-      <Panel position="top-left">
-        <Selected
-          selectedNode={selectedNode}
-          params={params}
-          setParams={setParams}
-          setSelectedNode={setSelectedNode}
-          setHoveredNode={setHoveredNode}
-        />
-      </Panel>
-      <Panel position="top-right">
-        <div className="gopkgview-mode">
-          {controlModeBtn.map((btn, i) => (
-            <ControlButton key={i} {...btn} />
+      {selectedId && (
+        <Panel position="top-left">
+          <div className="gopkgview-box gopkgview-row">
+            <button type="button" onClick={onUnselect} className="gopkgview-btn gopkgview-btn-close">
+              ✕ Unselect
+            </button>
+            <ToggleButton
+              text="Show only direct edges"
+              description="Show only the edges of the selected package."
+              active={filters.onlySelectedEdges}
+              onClick={() => toggle("onlySelectedEdges")}
+            />
+          </div>
+          <div className="gopkgview-box gopkgview-text">{selectedId}</div>
+        </Panel>
+      )}
+
+      <Panel position="top-right" className="gopkgview-right">
+        <div className="gopkgview-box gopkgview-row">
+          {typeToggles.map(({ key, text, description }) => (
+            <ToggleButton
+              key={key}
+              text={text}
+              description={description}
+              active={filters[key]}
+              onClick={() => toggle(key)}
+            />
           ))}
         </div>
-        {hoveredNode && (
-          <div className="gopkgview-hovered">
-            {hoveredNode.id === "." ? "This is a root" : hoveredNode.id}
+        {hoveredPkg && (
+          <div className="gopkgview-box gopkgview-text">
+            {hoveredPkg.importPath}
+            {hoveredPkg.error && <div className="gopkgview-error">{hoveredPkg.error}</div>}
           </div>
         )}
       </Panel>
