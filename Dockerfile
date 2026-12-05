@@ -1,12 +1,8 @@
 # syntax=docker/dockerfile:1
 
-#
-# Stage: build the executable
-#
-FROM --platform=$BUILDPLATFORM golang:1.25.3-alpine3.22 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 WORKDIR /build
 
-# Use mount cache for dependencies
 RUN --mount=type=cache,target=/go/pkg/mod/ \
     --mount=type=bind,source=go.sum,target=go.sum \
     --mount=type=bind,source=go.mod,target=go.mod \
@@ -18,7 +14,6 @@ ARG VERSION=dev
 ARG COMMIT=none
 ARG COMMIT_DATE=unknown
 
-# Build platform-specific
 RUN --mount=type=cache,target=/go/pkg/mod/ \
     --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=bind,target=. \
@@ -31,13 +26,11 @@ RUN --mount=type=cache,target=/go/pkg/mod/ \
     -X main.date=${COMMIT_DATE}" \
     -o /bin/gopkgview
 
-#
-# Stage: run the executable
-#
-FROM gcr.io/distroless/static-debian12
-COPY --from=builder /bin/gopkgview /gopkgview
+# gopkgview runs `go list`. Thus the runtime image must have the Go toolchain.
+FROM golang:1.27-alpine
+COPY --from=builder /bin/gopkgview /usr/local/bin/gopkgview
 
 EXPOSE 8080
 
-ENTRYPOINT ["/gopkgview"]
+ENTRYPOINT ["gopkgview"]
 CMD ["--root", "/app", "--addr", ":8080", "--skip-browser"]

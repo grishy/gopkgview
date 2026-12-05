@@ -1,11 +1,9 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
-# https://github.com/goreleaser/goreleaser/pull/4391
 version: 2
 
 report_sizes: true
 
 builds:
-  # https://goreleaser.com/customization/build/
   - env:
       - CGO_ENABLED=0
     flags:
@@ -16,34 +14,27 @@ builds:
       - -X main.commit={{.Commit}}
       - -X main.date={{.CommitDate}}
     targets:
-      # First class ports: https://go.dev/wiki/PortingPolicy#first-class-ports
       - go_118_first_class
       - freebsd_arm64
       - freebsd_amd64
     mod_timestamp: "{{ .CommitTimestamp }}"
 
 archives:
-  # https://goreleaser.com/customization/archive/
-  - format: tar.gz
+  - formats: [tar.gz]
     name_template: "{{ .ProjectName }}_v{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ if .Arm }}v{{ .Arm }}{{ end }}"
 
 checksum:
-  # https://goreleaser.com/customization/checksum/
   name_template: "checksums.txt"
 
 release:
-  # https://goreleaser.com/customization/release/
   target_commitish: "{{ .Commit }}"
   mode: replace
   header: |
     ### [README.md](https://github.com/grishy/gopkgview#readme) - For information on how to install and use
   footer: |
     Your PRs and issues are welcome! Thanks 😉
-  disable: false
-  skip_upload: false
 
 changelog:
-  # https://goreleaser.com/customization/changelog/
   sort: asc
   filters:
     exclude:
@@ -62,5 +53,5 @@ changelog:
     - title: "Documentation"
       regexp: "^.*docs[(\\w)]*:+.*$"
       order: 3
-    - title: Others
+    - title: "Others"
       order: 999

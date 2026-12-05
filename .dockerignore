@@ -1,0 +1,4 @@
+.git
+/dist
+/gopkgview
+frontend/node_modules

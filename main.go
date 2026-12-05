@@ -1,4 +1,4 @@
-// Package main provides the CLI entry point for gopkgview, a Go dependency visualization tool.
+// Package main is the CLI of gopkgview. gopkgview shows the import graph of a Go project in the browser.
 package main
 
 import (
@@ -12,16 +12,17 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"runtime/debug"
+	"syscall"
 	"time"
 
 	"github.com/pkg/browser"
-	"github.com/urfave/cli/v2"
+	"github.com/urfave/cli/v3"
 
 	"github.com/grishy/gopkgview/graph"
 )
 
-// Version information, injected at build time via ldflags.
+// Version data. The release build sets these values with ldflags.
 var (
 	version = "dev"
 	commit  = "none"
@@ -31,170 +32,129 @@ var (
 //go:embed frontend/dist/*
 var frontend embed.FS
 
-// buildVersion returns a formatted version string with build metadata.
+// A build from `go install module@version` has no ldflags. Then use the module version.
 func buildVersion() string {
-	if version == "dev" {
-		return fmt.Sprintf("%s (commit: %s, built: %s)", version, commit, date)
+	if version != "dev" {
+		return fmt.Sprintf("v%s (commit: %s, built: %s)", version, commit, date)
 	}
-	return fmt.Sprintf("v%s (commit: %s, built: %s)", version, commit, date)
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
 }
 
-func createJSONHandler(data []byte) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*") // Disable CORS for simplicity of UI development
-		w.Header().Set("Content-Type", "application/json")
-		if _, writeErr := w.Write(data); writeErr != nil {
-			log.Printf("Failed to write JSON: %v", writeErr)
-		}
-	}
-}
-
-func setupHTTPServer(dataJSON []byte) (*http.ServeMux, error) {
-	fsys, err := fs.Sub(frontend, "frontend/dist")
-	if err != nil {
-		return nil, fmt.Errorf("failed to get frontend subdirectory: %w", err)
+func run(ctx context.Context, cmd *cli.Command) error {
+	root := cmd.String("root")
+	patterns := cmd.Args().Slice()
+	if len(patterns) == 0 {
+		patterns = []string{"work"}
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/data", createJSONHandler(dataJSON))
-	mux.Handle("/", http.FileServer(http.FS(fsys)))
-
-	return mux, nil
-}
-
-func startServerAsync(server *http.Server, listener net.Listener, skipBrowser bool) {
-	go func() {
-		log.Print("Starting server on ", listener.Addr())
-
-		if !skipBrowser {
-			webAddr := "http://" + listener.Addr().String()
-			log.Println("Opening browser on ", webAddr)
-			if browserErr := browser.OpenURL(webAddr); browserErr != nil {
-				log.Printf("Failed to open browser: %v", browserErr)
-			}
-		}
-
-		if serveErr := server.Serve(listener); serveErr != http.ErrServerClosed {
-			log.Fatalf("Serve(): %v", serveErr)
-		}
-	}()
-}
-
-func runApp(ctx context.Context, cCtx *cli.Context) error {
-	addr := cCtx.String("addr")
-	root := cCtx.String("root")
-	gomod := cCtx.String("gomod")
-	skipBrowser := cCtx.Bool("skip-browser")
-	maxGoroutines := cCtx.Uint("max-goroutines")
-
-	if gomod == "" {
-		gomod = filepath.Join(root, "go.mod")
-	}
-
-	log.Println("Creating graph...")
-	packageGraph, err := graph.New(gomod, root, maxGoroutines)
-	if err != nil {
-		return fmt.Errorf("failed to build graph: %w", err)
-	}
-	log.Println("Graph created")
-
-	// Generate JSON blob for the UI
-	frontendData := map[string]any{
-		"nodes": packageGraph.Nodes(),
-		"edges": packageGraph.Edges(),
-	}
-
-	dataJSON, err := json.Marshal(frontendData)
-	if err != nil {
-		return fmt.Errorf("failed to marshal to JSON: %w", err)
-	}
-
-	mux, err := setupHTTPServer(dataJSON)
+	log.Printf("Loading packages %q from directory %q", patterns, root)
+	packageGraph, err := graph.Load(ctx, root, patterns)
 	if err != nil {
 		return err
 	}
-
-	// Start on any available port
-	lc := &net.ListenConfig{}
-	listener, err := lc.Listen(ctx, "tcp", addr)
-	if err != nil {
-		return fmt.Errorf("failed to listen: %w", err)
-	}
-
-	defer func() {
-		if closeErr := listener.Close(); closeErr != nil {
-			log.Printf("Failed to close listener: %v", closeErr)
+	for _, node := range packageGraph.Nodes {
+		if node.Error != "" {
+			log.Printf("Failed to load %s: %s", node.ImportPath, node.Error)
 		}
-	}()
+	}
+	log.Printf("Loaded %d packages and %d imports", len(packageGraph.Nodes), len(packageGraph.Edges))
 
-	server := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
+	graphJSON, err := json.Marshal(packageGraph)
+	if err != nil {
+		return fmt.Errorf("marshal graph: %w", err)
 	}
 
-	startServerAsync(server, listener, skipBrowser)
+	dist, err := fs.Sub(frontend, "frontend/dist")
+	if err != nil {
+		return fmt.Errorf("frontend files: %w", err)
+	}
 
-	<-ctx.Done()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/data", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, writeErr := w.Write(graphJSON); writeErr != nil {
+			log.Printf("Failed to write graph: %v", writeErr)
+		}
+	})
+	mux.Handle("/", http.FileServerFS(dist))
+
+	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", cmd.String("addr"))
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+
+	webAddr := "http://" + listener.Addr().String()
+	log.Print("Serving on ", webAddr)
+	if !cmd.Bool("skip-browser") {
+		if browserErr := browser.OpenURL(webAddr); browserErr != nil {
+			log.Printf("Failed to open browser: %v", browserErr)
+		}
+	}
+
+	select {
+	case err = <-serveErr:
+		return fmt.Errorf("serve: %w", err)
+	case <-ctx.Done():
+	}
+
 	log.Print("Shutting down...")
-	return server.Shutdown(ctx)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err = server.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	return nil
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, os.Kill)
-	defer stop()
-
-	// We are not long-running, time is enough
 	log.SetFlags(log.Lmicroseconds)
 
-	// Add a handler for force exiting if we don't exit gracefully (stuck)
-	go func() {
-		<-ctx.Done()
-		time.Sleep(3 * time.Second)
-
-		log.Print("Force exit")
-		os.Exit(1)
-	}()
-
-	app := &cli.App{
-		Name:    "gopkgview",
-		Usage:   "Show dependencies of a Go package",
+	cmd := &cli.Command{
+		Name:      "gopkgview",
+		Usage:     "Show the import graph of a Go project",
+		ArgsUsage: "[packages]",
+		Description: "The packages are go list patterns. They are relative to --root.\n" +
+			"The default is work: all packages of the module, or of all modules in go.work.\n" +
+			"The go command (Go 1.25 or later) must be in PATH. It finds the packages, modules and workspaces.",
 		Version: buildVersion(),
+		// Return the error to main, which prints it. By default, cli also prints it with the full help.
+		OnUsageError: func(_ context.Context, _ *cli.Command, err error, _ bool) error {
+			return fmt.Errorf("%w. See gopkgview --help", err)
+		},
 		Flags: []cli.Flag{
 			&cli.StringFlag{
-				Name:        "root",
-				EnvVars:     []string{"GO_PKGVIEW_ROOT"},
-				Usage:       "Path to start from",
-				DefaultText: "./",
+				Name:    "addr",
+				Sources: cli.EnvVars("GO_PKGVIEW_ADDR"),
+				Usage:   "Address to listen on. With port 0, the system selects a free port.",
+				Value:   "127.0.0.1:0",
 			},
 			&cli.StringFlag{
-				Name:    "gomod",
-				EnvVars: []string{"GO_PKGVIEW_GOMOD"},
-				Usage:   "Path to go.mod file to detect external dependencies",
-			},
-			&cli.StringFlag{
-				Name:        "addr",
-				EnvVars:     []string{"GO_PKGVIEW_ADDR"},
-				Usage:       "Address to listen on",
-				DefaultText: ":0",
-			},
-			&cli.UintFlag{
-				Name:    "max-goroutines",
-				EnvVars: []string{"GO_PKGVIEW_MAX_GOROUTINES"},
-				Usage:   "Maximum number of goroutines to use for parsing in parallel",
-				Value:   20,
+				Name:    "root",
+				Sources: cli.EnvVars("GO_PKGVIEW_ROOT"),
+				Usage:   "Directory to run go list in. Use the module root or a directory in the module.",
+				Value:   ".",
 			},
 			&cli.BoolFlag{
 				Name:    "skip-browser",
-				EnvVars: []string{"GO_PKGVIEW_SKIP_BROWSER"},
-				Usage:   "Don't open browser on start",
+				Sources: cli.EnvVars("GO_PKGVIEW_SKIP_BROWSER"),
+				Usage:   "Do not open the browser at start.",
 			},
 		},
-		Action: func(cCtx *cli.Context) error {
-			return runApp(ctx, cCtx)
-		},
+		Action: run,
 	}
 
-	if err := app.Run(os.Args); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "Error: %+v\n", err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := cmd.Run(ctx, os.Args)
+	stop()
+	if err != nil {
+		log.Printf("Error: %v", err)
+		os.Exit(1)
 	}
 }
