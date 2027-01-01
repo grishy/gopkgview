@@ -11,19 +11,19 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@xyflow/react": "^13.0.3",
+    "@xyflow/react": "^13.1.0",
     "elkjs": "^0.12.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@vitejs/plugin-react": "^6.3.1",
-    "eslint": "^10.16.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
-    "globals": "^17.15.0",
-    "prettier": "^3.10.2",
-    "vite": "^8.4.1"
+    "globals": "^17.15.1",
+    "prettier": "^3.10.3",
+    "vite": "^8.4.6"
   }
 }
